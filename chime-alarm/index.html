@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Chime alarm</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0e1116);--ink:light-dark(#111111,#eeeeee);--mut:light-dark(#5b6270,#9aa3b2);--acc:#0a5cff;--red:#e6261f;--card:light-dark(#f1f4f9,#1a1f29);--track:light-dark(#dde2ea,#2a3140)}
+*{box-sizing:border-box;min-width:0}
+body{margin:0 auto;max-width:560px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+h1{font-size:30px;line-height:1.1;margin:8px 0 4px}
+.sub{color:var(--mut);margin:0 0 16px}
+section{background:var(--card);border-radius:14px;padding:16px;margin-bottom:14px}
+h2{font-size:19px;margin:0 0 6px}
+p{margin:6px 0}
+.small{font-size:14px;color:var(--mut)}
+button{font:600 17px system-ui,-apple-system,sans-serif;border:0;border-radius:12px;padding:14px 18px;min-height:52px;width:100%;margin-top:10px;background:var(--acc);color:#fff;cursor:pointer}
+button.big{min-height:72px;font-size:21px}
+button.sec{background:transparent;color:var(--acc);border:2px solid var(--acc)}
+button.link{background:transparent;color:var(--mut);min-height:44px;font-weight:500;font-size:15px;text-decoration:underline}
+button:disabled{opacity:.4}
+button:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+.status{font-weight:600;margin-top:10px}
+.meter{height:24px;background:var(--track);border-radius:12px;position:relative;overflow:hidden;margin-top:12px}
+.meter i{position:absolute;left:0;top:0;bottom:0;width:0;background:var(--acc)}
+.row{display:flex;justify-content:space-between;gap:8px;font-size:14px;color:var(--mut);margin-top:4px}
+input[type=range]{width:100%;height:32px;accent-color:var(--acc)}
+label{display:block;margin-top:14px;font-weight:600}
+ul{padding-left:20px;margin:6px 0}
+#log li{font-variant-numeric:tabular-nums}
+#alarm{position:fixed;inset:0;z-index:9;display:none;flex-direction:column;align-items:center;justify-content:center;gap:20px;padding:24px;text-align:center;background:var(--red);color:#fff}
+#alarm.on{display:flex;animation:flash .6s steps(2) infinite}
+#alarm h2{font-size:44px}
+#alarm button{max-width:340px;min-height:100px;font-size:26px;background:#fff;color:var(--red)}
+@keyframes flash{50%{background:#7a0d09}}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<h1>Chime alarm</h1>
+<p class="sub">Put the phone next to the computer and tap Start. When the video plays a chime, the phone sounds a loud alarm.</p>
+
+<section>
+  <button id="listen" class="big">Start listening</button>
+  <p class="status" id="listenMsg">Tap Start, then allow the microphone.</p>
+  <div class="meter" aria-hidden="true"><i id="bar"></i></div>
+  <div class="row"><span>Ringing tone heard</span><span>full bar = alarm</span></div>
+  <ul id="log" class="small"></ul>
+</section>
+
+<section>
+  <h2>If it misses a chime</h2>
+  <p class="small">Right after a chime that didn't set off the alarm, tap this. It learns that chime from the last few seconds and listens for it from then on.</p>
+  <button id="learn" class="sec" disabled>That was the chime</button>
+  <p class="status" id="learnMsg">Mode: automatic (any ringing tone).</p>
+  <button id="forget" class="link" hidden>Forget the learned chime</button>
+</section>
+
+<section>
+  <h2>Settings</h2>
+  <label for="sens">Sensitivity</label>
+  <input id="sens" type="range" min="1" max="9" step="1" value="5">
+  <div class="row"><span>Catches more</span><span id="sensVal">5</span><span>Fewer false alarms</span></div>
+  <p class="small">If it goes off on other sounds, slide right. If it misses quiet chimes, slide left.</p>
+  <ul class="small">
+    <li>Turn the phone's volume all the way up. On iPhone, turn silent mode off, or the alarm is muted.</li>
+    <li>Keep this page open and on screen. It tries to keep the screen awake; plug the phone in for long videos.</li>
+  </ul>
+  <button id="test" class="sec">Test the alarm</button>
+</section>
+
+<div id="alarm" role="alertdialog" aria-label="Chime heard">
+  <h2>Chime!</h2>
+  <p id="alarmTime"></p>
+  <button id="stop">Stop alarm</button>
+</div>
+
+<script>
+{
+const FFT = 4096, FMIN = 300, FMAX = 8000, HOP = 40, COOLDOWN = 6000;
+const $ = id => document.getElementById(id);
+let ctx, an, src, stream, buf, binHz, b0, b1, timer = null;
+let mode = 'idle', bg = null, tracks = [], done = [], ring = [], frameNo = 0;
+let sig = null, sigBins = [], held = 0, lastHit = 0, listenStart = 0, wake = null, siren = null, buzz = null;
+let sens = 5;
+
+// Sensitivity 1..9 sets how much a tone must jump above the background (dB) and how long it must hold steady (ms).
+const riseNeed = () => 6 + sens * 2;        // 8..24 dB, default 16
+const holdNeed = () => 250 + sens * 50;     // 300..700 ms, default 500
+const matchNeed = () => 4 + sens * 1.5;     // learned-chime score, default 11.5
+
+try {
+  const s = JSON.parse(localStorage.getItem('chimeSig2') || 'null');
+  if (s && s.freqs && s.freqs.length) sig = s;
+  const t = +localStorage.getItem('chimeSens2');
+  if (t) sens = t;
+} catch (e) {}
+$('sens').value = sens; $('sensVal').textContent = sens;
+showMode();
+
+function showMode() {
+  $('learnMsg').textContent = sig ? 'Mode: listening for your learned chime (' + sig.freqs.length + ' tones).' : 'Mode: automatic (any ringing tone).';
+  $('forget').hidden = !sig;
+}
+
+async function setup() {
+  if (!ctx) {
+    ctx = new (window.AudioContext || window.webkitAudioContext)();
+    an = ctx.createAnalyser();
+    an.fftSize = FFT;
+    an.smoothingTimeConstant = 0;
+    const mute = ctx.createGain();
+    mute.gain.value = 0;
+    an.connect(mute); mute.connect(ctx.destination);
+    buf = new Float32Array(an.frequencyBinCount);
+    binHz = ctx.sampleRate / FFT;
+    b0 = Math.floor(FMIN / binHz);
+    b1 = Math.min(an.frequencyBinCount - 1, Math.ceil(FMAX / binHz));
+  }
+  await ctx.resume();
+  await getMic();
+  if (!timer) timer = setInterval(tick, HOP);
+}
+
+async function getMic() {
+  if (stream && stream.getAudioTracks().some(t => t.readyState === 'live')) return;
+  try { if (navigator.audioSession) navigator.audioSession.type = 'play-and-record'; } catch (e) {}
+  stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: false, noiseSuppression: false, autoGainControl: false}});
+  if (src) src.disconnect();
+  src = ctx.createMediaStreamSource(stream);
+  src.connect(an);
+}
+
+function dropMic() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null;
+  try { if (navigator.audioSession) navigator.audioSession.type = 'playback'; } catch (e) {}
+}
+
+function micError(e) {
+  $('listenMsg').textContent = (e && e.name === 'NotAllowedError')
+    ? 'Microphone access was blocked. Allow the microphone for this site in the browser settings, then tap Start again.'
+    : 'Could not start the microphone. Open this page from its https:// link in Safari or Chrome. (' + (e && e.message || e) + ')';
+}
+
+function frame() {
+  an.getFloatFrequencyData(buf);
+  const f = new Float32Array(b1 - b0 + 1);
+  for (let i = 0; i < f.length; i++) { const v = buf[b0 + i]; f[i] = isFinite(v) ? v : -140; }
+  return f;
+}
+
+function median(a) {
+  const s = Array.from(a).sort((x, y) => x - y);
+  return s[s.length >> 1];
+}
+
+// Peaks that stick out of their neighbourhood: candidates for ringing partials.
+function peaks(f) {
+  const out = [], n = f.length, W = 12;
+  for (let i = 2; i < n - 2; i++) {
+    const v = f[i];
+    if (v < f[i - 1] || v < f[i + 1] || v < f[i - 2] || v < f[i + 2]) continue;
+    let lo = 0, cnt = 0;
+    for (let j = Math.max(0, i - W); j <= Math.min(n - 1, i + W); j++) if (Math.abs(j - i) > 2) { lo += f[j]; cnt++; }
+    if (v - lo / cnt > 10) out.push(i);
+  }
+  return out;
+}
+
+function tick() {
+  if (!an || mode !== 'listen') return;
+  frameNo++;
+  const f = frame(), n = f.length, now = Date.now();
+  if (!bg) { bg = Float32Array.from(f); return; }
+
+  // Track steady tonal peaks across frames.
+  const pk = peaks(f), used = new Set();
+  for (const t of tracks) {
+    let best = -1, bd = 9;
+    for (const k of pk) { const d = Math.abs(k - t.bin); if (d <= 1 && d < bd && !used.has(k)) { bd = d; best = k; } }
+    if (best >= 0) {
+      used.add(best);
+      t.bin = best; t.miss = 0; t.last = now;
+      t.minB = Math.min(t.minB, best); t.maxB = Math.max(t.maxB, best);
+      t.peakRise = Math.max(t.peakRise, f[best] - t.base);
+    } else t.miss++;
+  }
+  for (const k of pk) if (!used.has(k)) {
+    tracks.push({bin: k, start: now, last: now, miss: 0, minB: k, maxB: k, base: bg[k], peakRise: f[k] - bg[k], fired: false});
+  }
+  const alive = [];
+  for (const t of tracks) {
+    const steady = t.maxB - t.minB <= 2;
+    if (t.miss > 2 || !steady) {
+      if (t.last - t.start >= 250 && steady) done.push({bin: t.bin, start: t.start, end: t.last, rise: t.peakRise});
+    } else alive.push(t);
+  }
+  tracks = alive;
+  done = done.filter(d => now - d.end < 12000);
+
+  let score = 0;
+  if (!sig) {
+    // Automatic: a tone that jumped up from the background and has held steady long enough.
+    for (const t of tracks) {
+      const age = now - t.start;
+      if (t.peakRise < 6) continue;
+      const s = Math.min(1, t.peakRise / riseNeed()) * Math.min(1, age / holdNeed());
+      if (s > score) score = s;
+    }
+  } else {
+    // Learned: how far the chime's own tones rise above background, beyond the general level.
+    const rise = new Float32Array(n);
+    for (let i = 0; i < n; i++) rise[i] = f[i] - bg[i];
+    let s = 0;
+    for (const k of sigBins) {
+      let m = -1e9;
+      for (let d = -1; d <= 1; d++) { const j = k + d; if (j >= 0 && j < n && rise[j] > m) m = rise[j]; }
+      s += m;
+    }
+    s = s / sigBins.length - Math.max(0, median(rise));
+    score = Math.max(0, s / matchNeed());
+    held = score >= 1 ? held + 1 : 0;
+    if (score >= 1 && held < 3) score = 0.99;
+  }
+
+  ring.push(f); if (ring.length > Math.round(10000 / HOP)) ring.shift();
+  const a = score > 0.5 ? 0.002 : 0.03;
+  for (let i = 0; i < n; i++) bg[i] += a * (f[i] - bg[i]);
+  $('bar').style.width = Math.round(Math.min(1, score) * 100) + '%';
+  if (now - listenStart < 2500) return;
+  if (score >= 1 && now - lastHit > COOLDOWN) hit();
+}
+
+function learn() {
+  const now = Date.now();
+  const recent = done.concat(tracks.filter(t => now - t.start >= 250).map(t => ({bin: t.bin, start: t.start, end: t.last, rise: t.peakRise})))
+    .filter(d => now - d.end < 9000);
+  let bins = [];
+  if (recent.length) {
+    // The chime = the strongest steady tone, plus other steady tones that started at the same moment.
+    recent.sort((x, y) => (y.rise * Math.min(1, (y.end - y.start) / 600)) - (x.rise * Math.min(1, (x.end - x.start) / 600)));
+    const lead = recent[0];
+    bins = recent.filter(d => Math.abs(d.start - lead.start) < 200).map(d => d.bin);
+  }
+  if (!bins.length && ring.length > 30) {
+    const T = ring.length, n = ring[0].length, med = new Float32Array(n), col = new Float32Array(T);
+    for (let i = 0; i < n; i++) { for (let t = 0; t < T; t++) col[t] = ring[t][i]; med[i] = median(col); }
+    let best = 0, bt = 0;
+    for (let t = 0; t < T; t++) { let s = 0; for (let i = 0; i < n; i++) { const d = ring[t][i] - med[i]; if (d > 0) s += d; } if (s > best) { best = s; bt = t; } }
+    const d = ring[bt].map((v, i) => v - med[i]);
+    bins = Array.from(d.keys()).filter(i => i > 0 && i < n - 1 && d[i] > 10 && d[i] >= d[i - 1] && d[i] >= d[i + 1]).sort((x, y) => d[y] - d[x]).slice(0, 6);
+  }
+  const uniq = [];
+  for (const b of bins) if (uniq.every(u => Math.abs(u - b) > 3)) uniq.push(b);
+  if (!uniq.length) { $('learnMsg').textContent = "Couldn't pick out a chime in the last few seconds. Tap the button right after the next chime."; return; }
+  sig = {freqs: uniq.slice(0, 8).map(k => (k + b0) * binHz)};
+  try { localStorage.setItem('chimeSig2', JSON.stringify(sig)); } catch (e) {}
+  buildBins();
+  showMode();
+}
+
+function buildBins() {
+  sigBins = sig ? sig.freqs.map(f => Math.round(f / binHz) - b0).filter(k => k >= 0 && k <= b1 - b0) : [];
+  if (sig && !sigBins.length) sig = null;
+}
+
+function fmt(ms) {
+  const s = Math.floor(ms / 1000), h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), r = s % 60;
+  return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(r).padStart(2, '0');
+}
+
+function hit() {
+  lastHit = Date.now();
+  held = 0;
+  const when = fmt(Date.now() - listenStart);
+  const li = document.createElement('li');
+  li.textContent = 'Chime at ' + when + ' after Start';
+  $('log').prepend(li);
+  alarm('Heard ' + when + ' after you tapped Start');
+}
+
+function alarm(text) {
+  $('alarm').dataset.prev = mode;
+  mode = 'alarm';
+  $('alarmTime').textContent = text;
+  $('alarm').classList.add('on');
+  dropMic();
+  startSiren();
+  $('stop').focus();
+}
+
+function startSiren() {
+  if (siren) return;
+  const o = ctx.createOscillator(), lfo = ctx.createOscillator(), lg = ctx.createGain(), g = ctx.createGain();
+  o.type = 'square'; o.frequency.value = 950;
+  lfo.type = 'triangle'; lfo.frequency.value = 1.5;
+  lg.gain.value = 450;
+  lfo.connect(lg); lg.connect(o.frequency);
+  g.gain.value = 0.9;
+  o.connect(g); g.connect(ctx.destination);
+  o.start(); lfo.start();
+  siren = {o, lfo};
+  if (navigator.vibrate) { navigator.vibrate([600, 300]); buzz = setInterval(() => navigator.vibrate([600, 300]), 900); }
+}
+
+function stopSiren() {
+  if (siren) { try { siren.o.stop(); siren.lfo.stop(); } catch (e) {} siren = null; }
+  if (buzz) { clearInterval(buzz); buzz = null; if (navigator.vibrate) navigator.vibrate(0); }
+}
+
+async function keepAwake() {
+  try { if ('wakeLock' in navigator && mode === 'listen') wake = await navigator.wakeLock.request('screen'); } catch (e) {}
+}
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') keepAwake(); });
+
+function resetDetector() { bg = null; tracks = []; held = 0; }
+
+function stopListening() {
+  mode = 'idle';
+  $('listen').textContent = 'Start listening';
+  $('listenMsg').textContent = 'Stopped.';
+  $('learn').disabled = true;
+  $('bar').style.width = '0';
+  if (wake) { wake.release().catch(() => {}); wake = null; }
+}
+
+$('listen').addEventListener('click', async () => {
+  if (mode === 'listen') { stopListening(); return; }
+  try { await setup(); } catch (e) { micError(e); return; }
+  buildBins(); showMode();
+  resetDetector(); done = []; ring = []; lastHit = 0; listenStart = Date.now();
+  mode = 'listen';
+  $('listen').textContent = 'Stop listening';
+  $('listenMsg').textContent = 'Listening… leave this page open.';
+  $('learn').disabled = false;
+  keepAwake();
+});
+
+$('learn').addEventListener('click', learn);
+$('forget').addEventListener('click', () => {
+  sig = null; sigBins = [];
+  try { localStorage.removeItem('chimeSig2'); } catch (e) {}
+  showMode();
+});
+
+$('sens').addEventListener('input', e => {
+  sens = +e.target.value;
+  $('sensVal').textContent = sens;
+  try { localStorage.setItem('chimeSens2', sens); } catch (er) {}
+});
+
+$('test').addEventListener('click', async () => {
+  try { await setup(); } catch (e) { micError(e); return; }
+  if (mode === 'alarm') return;
+  alarm('This is a test. Tap Stop.');
+});
+
+$('stop').addEventListener('click', async () => {
+  stopSiren();
+  $('alarm').classList.remove('on');
+  const prev = $('alarm').dataset.prev;
+  mode = 'idle';
+  try { await getMic(); } catch (e) { micError(e); stopListening(); return; }
+  if (prev === 'listen') {
+    resetDetector(); mode = 'listen';
+    $('listenMsg').textContent = 'Listening again…';
+    keepAwake();
+  }
+});
+}
+</script>
+</body>
+</html>
